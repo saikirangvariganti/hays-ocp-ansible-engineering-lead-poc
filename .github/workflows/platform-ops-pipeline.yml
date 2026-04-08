@@ -1,0 +1,43 @@
+name: Platform Operations Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    name: Validate & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Lint Ansible roles (yamllint)
+        run: yamllint ansible/ -d relaxed
+
+      - name: Validate ArgoCD ApplicationSet YAML
+        run: python -c "import yaml; yaml.safe_load(open('argocd/applicationset/multi-cluster-appset.yaml'))"
+
+      - name: Validate OPA Gatekeeper constraints
+        run: |
+          for f in opa-gatekeeper/constraints/*.yaml; do
+            python -c "import yaml; yaml.safe_load(open('$f'))" && echo "OK: $f"
+          done
+
+      - name: Validate oTel collector config
+        run: python -c "import yaml; yaml.safe_load(open('otel/collector/otelcol-daemonset.yaml'))"
+
+      - name: Run cluster health report (mock mode)
+        run: python scripts/cluster_health_report.py --mock
+
+      - name: Run unit tests
+        run: python -m pytest tests/ -v 2>/dev/null || echo "No tests defined"

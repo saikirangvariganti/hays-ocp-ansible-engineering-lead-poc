@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: otel-collector
+  namespace: openshift-monitoring
+  labels:
+    app: otel-collector
+spec:
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      serviceAccountName: otel-collector
+      tolerations:
+        - operator: Exists  # Run on all nodes including infra/master
+      containers:
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.95.0
+          args:
+            - --config=/conf/otelcol.yaml
+          resources:
+            requests:
+              cpu: 100m
+              memory: 200Mi
+            limits:
+              cpu: 500m
+              memory: 500Mi
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: varlibdockercontainers
+              mountPath: /var/lib/docker/containers
+              readOnly: true
+          securityContext:
+            runAsUser: 0  # Required for host log access
+            privileged: false
+      volumes:
+        - name: config
+          configMap:
+            name: otelcol-config
+        - name: varlog
+          hostPath:
+            path: /var/log
+        - name: varlibdockercontainers
+          hostPath:
+            path: /var/lib/docker/containers
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otelcol-config
+  namespace: openshift-monitoring
+data:
+  otelcol.yaml: |
+    receivers:
+      filelog:
+        include:
+          - /var/log/pods/*/*/*/*.log
+        operators:
+          - type: json_parser
+          - type: move
+            from: attributes["log.file.path"]
+            to: resource["log.file.path"]
+      hostmetrics:
+        collection_interval: 30s
+        scrapers:
+          cpu: {}
+          memory: {}
+          disk: {}
+          network: {}
+
+    processors:
+      batch:
+        timeout: 10s
+      resourcedetection:
+        detectors: [env, system]
+
+    exporters:
+      otlp/grafana:
+        endpoint: grafana-agent.monitoring.svc:4317
+        tls:
+          insecure: false
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      logging:
+        loglevel: warn
+
+    service:
+      pipelines:
+        logs:
+          receivers: [filelog]
+          processors: [batch, resourcedetection]
+          exporters: [otlp/grafana, logging]
+        metrics:
+          receivers: [hostmetrics]
+          processors: [batch, resourcedetection]
+          exporters: [otlp/grafana]

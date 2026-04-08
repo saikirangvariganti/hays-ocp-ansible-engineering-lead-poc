@@ -1,0 +1,77 @@
+---
+# Ansible role: ocp-cluster-upgrade
+# Automates OpenShift cluster upgrade via Machine Config Operator (MCO)
+# Called from AWX/Tower job template with cluster_version variable
+
+- name: Validate target version is set
+  ansible.builtin.assert:
+    that:
+      - target_ocp_version is defined
+      - target_ocp_version | length > 0
+    fail_msg: "target_ocp_version must be set (e.g. '4.14.15')"
+
+- name: Get current cluster version
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: ClusterVersion
+    name: version
+  register: current_version_result
+
+- name: Extract current version
+  ansible.builtin.set_fact:
+    current_ocp_version: "{{ current_version_result.resources[0].status.desired.version }}"
+
+- name: Display upgrade path
+  ansible.builtin.debug:
+    msg: "Upgrading OCP {{ current_ocp_version }} -> {{ target_ocp_version }}"
+
+- name: Check cluster operators are all available (pre-upgrade gate)
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: ClusterOperator
+  register: cluster_operators
+
+- name: Fail if any cluster operator is degraded
+  ansible.builtin.fail:
+    msg: "Cluster operator {{ item.metadata.name }} is degraded — resolve before upgrading"
+  when: >
+    item.status.conditions | selectattr('type', 'equalto', 'Degraded')
+    | selectattr('status', 'equalto', 'True') | list | length > 0
+  loop: "{{ cluster_operators.resources }}"
+
+- name: Initiate cluster upgrade
+  kubernetes.core.k8s:
+    api_version: config.openshift.io/v1
+    kind: ClusterVersion
+    name: version
+    state: present
+    definition:
+      spec:
+        desiredUpdate:
+          version: "{{ target_ocp_version }}"
+          force: "{{ force_upgrade | default(false) }}"
+
+- name: Wait for upgrade to complete (poll every 2 minutes, timeout 90 minutes)
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: ClusterVersion
+    name: version
+  register: upgrade_status
+  until: >
+    upgrade_status.resources[0].status.history[0].state == 'Completed'
+    or upgrade_status.resources[0].status.history[0].state == 'Partial'
+  retries: 45
+  delay: 120
+
+- name: Verify upgrade completed successfully
+  ansible.builtin.assert:
+    that:
+      - upgrade_status.resources[0].status.history[0].state == 'Completed'
+      - upgrade_status.resources[0].status.history[0].version == target_ocp_version
+    fail_msg: >
+      Upgrade to {{ target_ocp_version }} did not complete.
+      State: {{ upgrade_status.resources[0].status.history[0].state }}
+
+- name: Upgrade complete
+  ansible.builtin.debug:
+    msg: "OpenShift cluster successfully upgraded to {{ target_ocp_version }}"

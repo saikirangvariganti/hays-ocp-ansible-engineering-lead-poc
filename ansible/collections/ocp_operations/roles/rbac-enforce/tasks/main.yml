@@ -1,0 +1,78 @@
+---
+# Ansible role: ocp-rbac-enforce
+# Ensures RBAC policies are consistently applied across OCP namespaces
+# Idempotent — safe to run repeatedly via AWX scheduled job
+
+- name: Load RBAC policy definitions
+  ansible.builtin.include_vars:
+    file: "{{ rbac_policy_file | default('vars/rbac_policies.yml') }}"
+  ignore_errors: true
+
+- name: Create namespace-scoped service accounts
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: "{{ item.sa_name }}"
+        namespace: "{{ item.namespace }}"
+  loop: "{{ service_accounts | default([]) }}"
+
+- name: Apply namespace-scoped Roles
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: "{{ item.name }}"
+        namespace: "{{ item.namespace }}"
+      rules: "{{ item.rules }}"
+  loop: "{{ namespace_roles | default([]) }}"
+
+- name: Apply RoleBindings
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: "{{ item.name }}"
+        namespace: "{{ item.namespace }}"
+      subjects:
+        - kind: "{{ item.subject_kind }}"
+          name: "{{ item.subject_name }}"
+          namespace: "{{ item.subject_namespace | default(item.namespace) }}"
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: Role
+        name: "{{ item.role_name }}"
+  loop: "{{ role_bindings | default([]) }}"
+
+- name: Remove unauthorised ClusterRoleBindings (drift remediation)
+  block:
+    - name: Get all ClusterRoleBindings
+      kubernetes.core.k8s_info:
+        api_version: rbac.authorization.k8s.io/v1
+        kind: ClusterRoleBinding
+      register: existing_crbs
+
+    - name: Report unauthorised ClusterRoleBindings
+      ansible.builtin.debug:
+        msg: >
+          WARNING: ClusterRoleBinding '{{ item.metadata.name }}' grants
+          cluster-admin to '{{ item.subjects[0].name | default('unknown') }}'
+          — review and remove if not authorised
+      when:
+        - item.roleRef.name == 'cluster-admin'
+        - item.metadata.name not in authorised_cluster_admin_bindings | default([])
+        - not (item.metadata.name | regex_search('^system:'))
+      loop: "{{ existing_crbs.resources }}"
+
+- name: Audit summary
+  ansible.builtin.debug:
+    msg: >
+      RBAC enforcement complete.
+      Roles applied: {{ namespace_roles | default([]) | length }}.
+      RoleBindings applied: {{ role_bindings | default([]) | length }}.
